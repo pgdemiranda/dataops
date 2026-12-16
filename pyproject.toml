@@ -1,0 +1,22 @@
+[project]
+name = "dataops"
+version = "0.1.0"
+description = "Local Data Lakehouse lab with CDC, Apache Iceberg and Data Contracts"
+readme = "README.md"
+authors = [
+    { name = "Pablo Gomes de Miranda", email = "pgdemiranda@gmail.com" }
+]
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "duckdb>=1.3.0",
+    "pyarrow>=18.0.0",
+    "pyiceberg[pyarrow,pyiceberg-core,s3fs]>=0.9.0",
+    "python-dotenv>=1.0.0",
+]
+
+[project.scripts]
+dataops = "dataops:main"
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
