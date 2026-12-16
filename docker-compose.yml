@@ -31,6 +31,7 @@ services:
     volumes:
       - pg_data:/var/lib/postgresql/data
       - ./infra/postgres/init.sh:/docker-entrypoint-initdb.d/01-init.sh:ro
+      - ./infra/postgres/schema.sql:/docker-entrypoint-initdb.d/02-schema.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
       interval: 5s
@@ -123,7 +124,6 @@ services:
       LAKEKEEPER__PG_ENCRYPTION_KEY: ${LAKEKEEPER_PG_ENCRYPTION_KEY}
       LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://${LAKEKEEPER_DB_USER}:${LAKEKEEPER_DB_PASSWORD}@postgres:5432/${LAKEKEEPER_DB_NAME}
       LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://${LAKEKEEPER_DB_USER}:${LAKEKEEPER_DB_PASSWORD}@postgres:5432/${LAKEKEEPER_DB_NAME}
-      LAKEKEEPER__BASE_URI: http://localhost:8181
       RUST_LOG: warn,lakekeeper=info
     command: ["serve"]
     ports:
@@ -164,9 +164,48 @@ services:
     networks:
       - lakehouse
 
+  debezium:
+    image: ${DEBEZIUM_IMAGE}
+    container_name: lakehouse-debezium
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      lakekeeper-init:
+        condition: service_completed_successfully
+    environment:
+      JAVA_OPTS: "-Xms192m -Xmx448m -XX:+UseG1GC"
+      POSTGRES_DB: ${POSTGRES_DB}
+      DEBEZIUM_DB_USER: ${DEBEZIUM_DB_USER}
+      DEBEZIUM_DB_PASSWORD: ${DEBEZIUM_DB_PASSWORD}
+      ICEBERG_WAREHOUSE: ${ICEBERG_WAREHOUSE}
+      S3_ENDPOINT: ${S3_ENDPOINT}
+      S3_REGION: ${S3_REGION}
+      AWS_REGION: ${S3_REGION}
+      AWS_ACCESS_KEY_ID: ${SILO_ROOT_USER}
+      AWS_SECRET_ACCESS_KEY: ${SILO_ROOT_PASSWORD}
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:8080:8080"
+    volumes:
+      - ./infra/debezium/application.properties:/debezium/config/application.properties:ro
+      - debezium_data:/debezium/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9000/q/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 25s
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+    networks:
+      - lakehouse
+
 volumes:
   pg_data:
   silo_data:
+  debezium_data:
 
 networks:
   lakehouse:

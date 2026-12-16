@@ -128,3 +128,104 @@ O script não sobe a infraestrutura (isso é feito pelo `docker compose up -d`);
   ```bash
   ssh -N -L 8181:127.0.0.1:8181 -L 9001:127.0.0.1:9001 usuario@servidor
   ```
+
+### Fase 2 — Ingestão CDC Contínua
+
+#### O que é
+Implementação de ingestão contínua por **CDC (Change Data Capture)** baseado em log de transações: um gerador Python executa operações transacionais (`INSERT`, `UPDATE` e `DELETE`) no PostgreSQL OLTP, o **Debezium Server Iceberg** captura essas mudanças em tempo real a partir do WAL e grava micro-lotes diretamente nas tabelas Iceberg da camada `bronze` (`bronze.customers` e `bronze.orders`). Com múltiplos snapshots encadeados gerados continuamente, validamos consultas de **Time Travel** por versão (`AT (VERSION => ...)`) e por timestamp (`AT (TIMESTAMP => ...)`) usando DuckDB e PyIceberg.
+
+#### O papel do Debezium (e por que sem Kafka)
+A abordagem tradicional de replicar bancos transacionais por **polling** (`SELECT ... WHERE updated_at > ...` periódico) sobrecarrega o OLTP, perde exclusões (`DELETE`) e perde estados intermediários entre duas execuções. O **Debezium** resolve isso com CDC baseado em log:
+
+- **Leitura direta do WAL:** toda escrita no PostgreSQL passa primeiro pelo *Write-Ahead Log*. Com `wal_level=logical`, plugin nativo `pgoutput`, uma `PUBLICATION` (`dbz_publication`) e um *replication slot* (`dbz_slot`), o Debezium se conecta como uma réplica lógica e recebe cada mudança em tempo real quase sem impacto nas consultas OLTP.
+- **Snapshot inicial + streaming contínuo:** na primeira subida, ele faz a leitura inicial das tabelas existentes (`__op = 'r'`) e emenda automaticamente no fluxo contínuo do WAL (`__op = 'c'` insert, `'u'` update, `'d'` delete).
+- **Checkpoint por LSN:** cada evento do WAL carrega um **LSN** (*Log Sequence Number*). O Debezium registra o último LSN confirmado no Iceberg, retomando exatamente de onde parou após reinicializações sem perda de eventos.
+- **Por que Debezium Server Iceberg (Quarkus) sem Kafka:** na arquitetura clássica (Debezium + Kafka Connect + Kafka + Spark/Flink), o custo de RAM em JVM estouraria o orçamento do laboratório. O **Debezium Server** é empacotado sobre o **Quarkus** (framework Java voltado a containers com inicialização rápida e baixo consumo de memória) e escreve diretamente no sink Iceberg — eliminando Kafka e Spark.
+
+#### O que foi construído na Fase 2
+- **Schema OLTP e publicação lógica (`infra/postgres/schema.sql`):** cria de forma idempotente as tabelas `app.customers` e `app.orders` com `REPLICA IDENTITY FULL` e declara a `PUBLICATION dbz_publication` sob autoria do `postgres`, preservando privilégio mínimo na role `debezium` (`REPLICATION` + `SELECT`, sem superusuário). O arquivo também foi montado em `/docker-entrypoint-initdb.d/02-schema.sql` no `docker-compose.yml` para inicialização automática em ambientes novos.
+- **Debezium Server Iceberg (`infra/debezium/application.properties` + `docker-compose.yml`):** serviço permanente `lakehouse-debezium` conectado ao Postgres via `pgoutput`, ao catálogo REST do Lakekeeper (`http://lakekeeper:8181/catalog`, warehouse `lakehouse`, namespace `bronze`) e ao Pigsty Silo via `S3FileIO`. Usa o transform `ExtractNewRecordState` (`unwrap`) para achatar o envelope de eventos e injetar `__op`, `__deleted`, `__source_ts_ms` e `__lsn`.
+- **Gerador OLTP (`scripts/oltp_generator.py`):** script Python (`psycopg`) que simula carga transacional em ondas (`--batches`) ou modo contínuo (`--continuous`), combinando criação de clientes e pedidos, progressão de status (`pending -> paid -> shipped -> delivered`), upgrade de `tier` e remoção de pedidos (`DELETE`).
+- **Validação de Time Travel (`scripts/fase2_timetravel.py`):** inspeciona o schema auto-criado e o histórico de snapshots em `bronze.orders`, executa leituras históricas via PyIceberg (`table.scan(snapshot_id=...)`) e DuckDB (`AT (VERSION => ...)` e `AT (TIMESTAMP => ...)`) e reconstrói a trilha completa de mudanças por pedido ordenada pelo `__lsn`.
+
+#### Como cada peça se conecta
+
+| Serviço / Ferramenta | Porta (Host) | Protocolo | Papel na Arquitetura (Fase 2) |
+| :--- | :--- | :--- | :--- |
+| Gerador OLTP (`oltp_generator.py`) | Processo local | TCP / PostgreSQL | Executa transações (`INSERT`, `UPDATE`, `DELETE`) em `oltp.app.*`. |
+| PostgreSQL (`oltp` DB) | `5432` | TCP / `pgoutput` | Grava mutações no WAL e as transmite via `dbz_publication` / `dbz_slot`. |
+| Debezium Server Iceberg | `8080` (app) / `9000` (interna health) | HTTP / S3 / REST | Consome o WAL, achata eventos em micro-lotes, grava Parquet/Avro no Silo e commita no Lakekeeper. |
+| Pigsty Silo (API S3) | `9000` | HTTP / S3 | Armazena os data files `.parquet` e metadados Iceberg de `bronze.customers`, `bronze.orders` e offsets. |
+| Lakekeeper | `8181` | HTTP REST | Cria tabelas sob demanda, entrega credenciais STS e executa commits atômicos por micro-lote. |
+| DuckDB / PyIceberg | Processo local | HTTP + S3 | Leem snapshots atuais e históricos (Time Travel) diretamente da camada `bronze`. |
+
+O fluxo ponta a ponta de uma transação OLTP até o Time Travel segue cinco passos:
+
+1. **Escrita OLTP (Python -> Postgres):** `oltp_generator.py` executa um bloco de `INSERT`/`UPDATE`/`DELETE` e faz `COMMIT` no banco `oltp`.
+2. **Captura no WAL (Postgres -> Debezium):** o Postgres transmite as alterações confirmadas pelo *replication slot* `dbz_slot` usando o protocolo lógico `pgoutput`.
+3. **Transformação e agrupamento (Debezium):** o SMT `ExtractNewRecordState` achata cada evento em colunas planas com `__op`, `__deleted`, `__source_ts_ms` e `__lsn`; o sink Iceberg agrupa o micro-lote em memória (`poll.interval.ms=2000`, `max.batch.size=512`).
+4. **Escrita S3 e commit atômico (Debezium -> Silo + Lakekeeper):** o Debezium grava novos arquivos `.parquet` e manifests no Silo e envia o commit atômico ao Lakekeeper para `bronze.customers` e `bronze.orders` (gerando um novo snapshot imutável por lote). Em seguida, atualiza o offset do WAL na tabela Iceberg `bronze._debezium_offset_storage`.
+5. **Leitura e Time Travel (DuckDB / PyIceberg -> Lakekeeper + Silo):** os clientes consultam o snapshot vigente ou viajam para qualquer snapshot anterior por ID (`AT (VERSION => ...)`) ou timestamp (`AT (TIMESTAMP => ...)`), lendo apenas os manifests e arquivos Parquet pertencentes àquele ponto no tempo.
+
+#### O que está sendo usado (imagens, scripts e orçamento de RAM)
+- **Debezium Server Iceberg (`ghcr.io/memiiso/debezium-server-iceberg:1.3.0.Final`, limite `768M`):** Quarkus 3.33 + Debezium 3.7 + Apache Iceberg 1.12 sobre Java 21, com heap limitado por `JAVA_OPTS="-Xms192m -Xmx448m -XX:+UseG1GC"`.
+- **Orçamento ativo atualizado (Fase 1 + Fase 2):** teto permanente de `2048M` (`512M` Postgres + `512M` Silo + `256M` Lakekeeper + `768M` Debezium), mantendo folga dentro da meta de 2,5–3 GB.
+- **Consumo real medido após ingestão:** ~`771 MiB` no total (`lakehouse-debezium` ~`484 MiB`, `lakehouse-silo` ~`115 MiB`, `lakehouse-postgres` ~`87 MiB`, `lakehouse-lakekeeper` ~`86 MiB`).
+- **Nova dependência Python (`uv`):** `psycopg[binary]>=3.2.0` adicionada em `pyproject.toml`.
+
+#### Decisões e Incidentes
+- **Idempotência de `infra/lakekeeper/init.sh` (`HTTP 400 CreateWarehouseStorageProfileOverlap`):** ao reexecutar o `docker compose up -d`, o container `lakekeeper-init` falhou porque o Lakekeeper `v0.15.1` retorna `HTTP 400` (e não `409`) quando o `storage-profile` colide com o warehouse já criado — além de um `HTTP 500` transitório quando o `postgres` foi recriado enquanto o pool `sqlx` do Lakekeeper (`test_before_acquire: false`) mantinha conexões antigas. O script foi corrigido para consultar `GET /management/v1/info` (`bootstrapped`) e `GET /management/v1/warehouse` antes de enviar `POST`, tornando o bootstrap verdadeiramente idempotente.
+- **Convenções do Quarkus no Debezium `1.3.0.Final`:** inspecionando `/debezium/run.sh`, confirmou-se que o processo lê `/debezium/config/application.properties` (não `/debezium/conf/`) e expõe o endpoint de saúde `/q/health` na interface de gerenciamento interna na porta `9000` (não `8080`). O volume e o `healthcheck` do `docker-compose.yml` foram ajustados de acordo.
+- **Remoção de `LAKEKEEPER__BASE_URI`:** manter `LAKEKEEPER__BASE_URI=http://localhost:8181` fazia o endpoint `/catalog/v1/config` devolver `localhost:8181` nas *overrides*, fazendo o Debezium dentro do container tentar conectar em si mesmo (`Connection refused`). Sem essa variável, o Lakekeeper infere o host dinamicamente pelo header HTTP `Host` de cada requisição (`lakekeeper:8181` dentro da rede Docker e `localhost:8181` no host/navegador).
+- **Iceberg `format-version=2`, `upsert=false`, `REPLICA IDENTITY FULL` e `decimal.handling.mode=double`:** a versão `1.3.0.Final` adota Iceberg v3 por padrão; fixar `format-version=2` garante compatibilidade plena com DuckDB e PyIceberg. Usar `upsert=false` (append-only) transforma a `bronze` em log imutável completo de auditoria (preparando o terreno para `MERGE INTO` na `silver` na Fase 4), enquanto `REPLICA IDENTITY FULL` + `delete.tombstone.handling.mode=rewrite` preserva todos os campos da linha mesmo em eventos de `DELETE`. `decimal.handling.mode=double` evita serialização de `NUMERIC(12,2)` em bytes base64.
+- **Offsets no próprio Iceberg (`IcebergOffsetBackingStore`):** por padrão, o `debezium-server-iceberg` persiste o offset do WAL na tabela `bronze._debezium_offset_storage` dentro do próprio Lakekeeper, deixando o container do Debezium stateless e versionando o estado do conector junto ao Lakehouse.
+- **Ordenação de snapshots por `timestamp_ms` e desempate CDC por `__lsn`:** dois aprendizados práticos surgiram ao consultar a `bronze`: (1) o array `metadata.snapshots` retornado pelo catálogo não tem garantia de ordem cronológica (vem ordenado por `snapshot_id`), devendo ser sempre ordenado por `timestamp_ms` ou `sequence_number`; (2) operações executadas na mesma transação OLTP (ex.: `INSERT` e `DELETE` do mesmo pedido no mesmo lote) compartilham exatamente o mesmo `__source_ts_ms`, exigindo ordenação por `__lsn` para reconstruir a sequência exata do WAL.
+- **Observação para a Fase 5 (small files):** cada onda gravou um arquivo Parquet de ~3,8 KB em `bronze.orders` e `bronze.customers`, reproduzindo de forma realista o acúmulo de *small files* típico de ingestão streaming que será tratado com compactação e expiração de snapshots na Fase 5.
+
+#### O que os scripts da Fase 2 fazem
+- **`scripts/oltp_generator.py`:** executa ondas transacionais no banco `oltp`. Na 1ª onda insere 3 clientes e 5 pedidos `pending`; nas ondas seguintes insere novos clientes/pedidos, avança o `status` de 2 pedidos existentes, promove o `tier` de 1 cliente e deleta 1 pedido. Suporta execução finita (`--batches N --interval S`) e streaming contínuo (`--continuous`).
+- **`scripts/fase2_timetravel.py`:** lista o schema e os snapshots ordenados cronologicamente de `bronze.orders`, compara contagens entre o 1º e o último snapshot via PyIceberg, executa consultas SQL de Time Travel no DuckDB usando `AT (VERSION => ...)` e `AT (TIMESTAMP => ...)`, exibe a distribuição por `__op`/`__deleted` e imprime a trilha completa de mudanças de pedidos alterados ou removidos ordenada por `__lsn`.
+
+#### Como fazer e comandos úteis
+1. Aplicar o schema OLTP e a publicação lógica no PostgreSQL em execução (idempotente) e validar privilégios da role `debezium`:
+   ```bash
+   docker exec -i lakehouse-postgres psql -v ON_ERROR_STOP=1 -U postgres -d oltp < infra/postgres/schema.sql
+   docker exec lakehouse-postgres psql -U postgres -d oltp -c "\dRp+ dbz_publication" -c "SELECT table_schema, table_name, has_table_privilege('debezium', format('%I.%I', table_schema, table_name), 'SELECT') AS dbz_select FROM information_schema.tables WHERE table_schema = 'app';"
+   ```
+2. Garantir `DEBEZIUM_IMAGE=ghcr.io/memiiso/debezium-server-iceberg:1.3.0.Final` no `.env`, validar o `docker-compose.yml` e subir os serviços:
+   ```bash
+   docker compose config --quiet && echo OK
+   docker compose up -d
+   docker compose ps -a
+   ```
+3. Conferir os logs do Debezium e o *replication slot* ativo no PostgreSQL:
+   ```bash
+   docker logs lakehouse-debezium --tail 30
+   docker exec lakehouse-postgres psql -U postgres -d oltp -c "SELECT slot_name, plugin, active, restart_lsn FROM pg_replication_slots;"
+   ```
+4. Sincronizar dependências Python (`psycopg[binary]`), gerar 3 ondas de eventos OLTP e validar o Time Travel:
+   ```bash
+   uv sync
+   uv run python scripts/oltp_generator.py --batches 3 --interval 5
+   sleep 5
+   uv run python scripts/fase2_timetravel.py
+   ```
+5. Opcional — deixar o gerador rodando em modo contínuo (interromper com `Ctrl+C`) e acompanhar o consumo de RAM:
+   ```bash
+   uv run python scripts/oltp_generator.py --continuous --interval 5
+   docker stats --no-stream --format "table {{.Name}}\t{{.MemUsage}}\t{{.MemPerc}}"
+   ```
+
+#### O que esperar
+- Todos os quatro serviços permanentes (`postgres`, `silo`, `lakekeeper`, `debezium`) ficam `Up (healthy)` e o slot `dbz_slot` aparece com `active = t` em `pg_replication_slots`.
+- Após 3 ondas do gerador, o Debezium cria automaticamente `bronze.customers` (7 eventos em 3 snapshots) e `bronze.orders` (17 eventos em 3 snapshots), com commits de ~100 ms cada.
+- **`scripts/fase2_timetravel.py`:**
+  - `AT (VERSION => snapshot_1)`: retorna apenas os 5 eventos iniciais (`__op = 'c'`), antes de qualquer `UPDATE` ou `DELETE`.
+  - `AT (TIMESTAMP => ...)`: retorna o estado intermediário do snapshot 2 (`11` eventos: `c`, `u` e `d`).
+  - Consulta atual: retorna todos os `17` eventos (`11` `c`, `4` `u`, `2` `d` com `__deleted = 'true'`).
+  - Trilha CDC ordenada por `__lsn`: exibe a evolução completa de cada pedido (`pending -> paid -> shipped`) e exclusões na sequência exata do WAL.
+
+#### Onde visualizar
+- **Lakekeeper UI:** `http://localhost:8181/ui` — dentro de `lakehouse -> bronze`, ficam visíveis `customers`, `orders` e `_debezium_offset_storage`, com histórico de snapshots e schemas evoluídos automaticamente.
+- **Pigsty Silo Console Web:** `http://localhost:9001` — no bucket `warehouse`, cada tabela possui sua pasta `<table_uuid>/` contendo `metadata/` (um `*.gz.metadata.json` e `snap-*.avro` por micro-lote) e `data/` (arquivos `.parquet` pequenos gerados a cada onda).
+- **Endpoint do Debezium (host local):** `http://localhost:8080` (com interface de gerenciamento `/q/health` na porta `9000` interna do container).
