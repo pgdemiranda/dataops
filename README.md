@@ -20,9 +20,9 @@ Laboratório prático de engenharia de dados (DataOps) voltado à construção p
 
 ## Livros Âncoras
 
-- **Principal:** *Apache Iceberg: The Definitive Guide* (O'Reilly, 2024)
-- **Apoio:** *Data Contracts* (O'Reilly, 2025)
-- **Apoio:** *DuckDB in Action* (Manning, 2024)
+- **Principal:** [*Apache Iceberg: The Definitive Guide* (O'Reilly, 2024)](docs/leituras/apache-iceberg-the-definitive-guide.md)
+- **Apoio:** [*Data Contracts* (O'Reilly, 2025)](docs/leituras/data-contracts.md)
+- **Apoio:** [*DuckDB in Action* (Manning, 2024)](docs/leituras/duckdb-in-action.md)
 
 ## Roteiro em 5 Fases
 
@@ -70,16 +70,16 @@ O ponto central da arquitetura Iceberg é que os dados pesados nunca passam pelo
 - **Pigsty Silo (`pgsty/silo:latest`, limite `512M`):** object storage S3 local com bucket `warehouse` criado de forma idempotente pelo container one-shot `silo-init` (`64M`, `pgsty/mc:latest`, `infra/silo/init.sh`).
 - **Lakekeeper (`quay.io/lakekeeper/catalog:v0.15.1`, limite `256M`):** catálogo Iceberg REST em Rust, inicializado via `lakekeeper-migrate` (`256M`, one-shot) e `lakekeeper-init` (`64M`, one-shot, `infra/lakekeeper/init.sh`), que executa o bootstrap e registra o warehouse `lakehouse` apontando para o Silo (`s3-compat`, `path-style-access: true`, `sts-enabled: true`, `remote-signing-enabled: false`).
 - **Orçamento ativo na Fase 1:** `1280M` permanentes (`postgres` + `silo` + `lakekeeper`), todas as portas com bind em `127.0.0.1`.
-- **Cliente Python (`uv`, Python 3.12):** `pyiceberg[pyarrow,pyiceberg-core,s3fs]`, `pyarrow`, `duckdb` e `python-dotenv`, executados via `scripts/fase1.py` (que valida a fundação após os containers subirem: cria `bronze.events`, grava dois lotes, inspeciona `metadata.json`/manifests/arquivos Parquet e consulta a tabela via DuckDB).
+- **Cliente Python (`uv`, Python 3.12):** `pyiceberg[pyarrow,pyiceberg-core,s3fs]`, `pyarrow`, `duckdb` e `python-dotenv`, executados via `scripts/fase1_metadata.py` (que valida a fundação após os containers subirem: cria `bronze.events`, grava dois lotes, inspeciona `metadata.json`/manifests/arquivos Parquet e consulta a tabela via DuckDB).
 
 #### Decisões e Incidentes
 - **Substituição de `quay.io/minio/minio` por `pgsty/silo` + `pgsty/mc`:** o pull inicial das imagens oficiais da MinIO na Quay.io falhou com `401 Unauthorized` devido à restrição de acesso público às imagens comunitárias. Optou-se pelo fork comunitário mantido pelo projeto Pigsty (`pgsty/silo` e `pgsty/mc`) como drop-in replacement para preservar a compatibilidade S3/STS com Lakekeeper e AWS SDK v2 (Debezium na Fase 2), manter o Console Web na porta `9001` e evitar depuração de divergências de protocolo S3 fora do escopo do laboratório.
 - **Extras `pyiceberg-core` e `s3fs` no PyIceberg:** ao executar `table.append()` em `bronze.events` (com *Hidden Partitioning* `DayTransform`), o PyIceberg exige o módulo Rust `pyiceberg_core` para `pyarrow_transform` no cálculo das partições. A dependência foi ajustada para `pyiceberg[pyarrow,pyiceberg-core,s3fs]` em `pyproject.toml`.
 - **Credential Vending via STS no Pigsty Silo (`sts-enabled: true`, `remote-signing-enabled: false`):** com `sts-enabled: false`, o Lakekeeper ativou *Remote Signing* por padrão, fazendo o PyIceberg cair no fallback `FsspecFileIO`/`s3fs` e falhar com `AccessDenied` no `PutObject` concorrente de manifests no segundo `append`. Habilitar STS nativo no `storage-profile` do Lakekeeper ativou Credential Vending real via STS do Silo e restaurou o uso direto do `PyArrowFileIO`.
-- **Metadados comprimidos com gzip (`*.gz.metadata.json`):** o Lakekeeper grava os arquivos de metadado Iceberg comprimidos em gzip por padrão; `scripts/fase1.py` detecta o header `\x1f\x8b` e descomprime antes de parsear o JSON.
+- **Metadados comprimidos com gzip (`*.gz.metadata.json`):** o Lakekeeper grava os arquivos de metadado Iceberg comprimidos em gzip por padrão; `scripts/fase1_metadata.py` detecta o header `\x1f\x8b` e descomprime antes de parsear o JSON.
 - **Autenticação do Lakekeeper desativada por escopo (`Warning: Authentication is OFF`):** decisão intencional para as fases iniciais do laboratório, com o acesso isolado na camada de rede via `BIND_ADDR=127.0.0.1` (acesso apenas local ou via túnel SSH). Evita adicionar um IdP em JVM (como Keycloak) e OpenFGA dentro do orçamento de 2,5–3 GB de RAM; posteriormente pode ser acoplado um IdP OIDC leve em Go (ex.: Dex ou Authelia) via `LAKEKEEPER__OPENID_PROVIDER_URI` sem violar o orçamento de recursos.
 
-#### O que `scripts/fase1.py` faz
+#### O que `scripts/fase1_metadata.py` faz
 O script não sobe a infraestrutura (isso é feito pelo `docker compose up -d`); ele valida a fundação ponta a ponta com os containers já ativos:
 
 1. Conecta ao catálogo Lakekeeper via PyIceberg (`http://localhost:8181/catalog`, warehouse `lakehouse`) e cria o namespace `bronze`.
@@ -104,10 +104,10 @@ O script não sobe a infraestrutura (isso é feito pelo `docker compose up -d`);
    docker compose up -d
    docker compose ps -a
    ```
-3. Instalar dependências com `uv` e rodar `scripts/fase1.py` (validação ponta a ponta de escrita Iceberg, inspeção de metadados e leitura no DuckDB):
+3. Instalar dependências com `uv` e rodar `scripts/fase1_metadata.py` (validação ponta a ponta de escrita Iceberg, inspeção de metadados e leitura no DuckDB):
    ```bash
    uv sync
-   uv run python scripts/fase1.py
+   uv run python scripts/fase1_metadata.py
    ```
 4. Conferir o consumo real de memória:
    ```bash
