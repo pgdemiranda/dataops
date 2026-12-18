@@ -1,0 +1,67 @@
+checks for bronze_orders:
+  - row_count > 0
+  - schema:
+      name: Contrato estrutural de bronze.orders
+      fail:
+        when required column missing:
+          - order_id
+          - customer_id
+          - status
+          - amount
+          - currency
+          - created_at
+          - updated_at
+          - __op
+          - __deleted
+          - __lsn
+        when wrong column type:
+          order_id: BIGINT
+          customer_id: BIGINT
+          status: VARCHAR
+          amount: DOUBLE
+          currency: VARCHAR
+          __op: VARCHAR
+          __lsn: BIGINT
+  - missing_count(order_id) = 0
+  - missing_count(customer_id) = 0
+  - missing_count(status) = 0
+  - missing_count(amount) = 0
+  - min(amount) > 0
+  - invalid_count(status) = 0:
+      valid values: [pending, paid, shipped, delivered, cancelled]
+  - invalid_count(currency) = 0:
+      valid values: [BRL]
+  - invalid_count(__op) = 0:
+      valid values: [r, c, u, d]
+
+checks for bronze_customers:
+  - row_count > 0
+  - schema:
+      name: Contrato estrutural de bronze.customers
+      fail:
+        when required column missing:
+          - customer_id
+          - name
+          - email
+          - tier
+          - created_at
+          - updated_at
+          - __op
+          - __deleted
+          - __lsn
+        when wrong column type:
+          customer_id: BIGINT
+          name: VARCHAR
+          email: VARCHAR
+          tier: VARCHAR
+          __op: VARCHAR
+          __lsn: BIGINT
+  - missing_count(customer_id) = 0
+  - missing_count(name) = 0
+  - missing_count(email) = 0
+  - invalid_count(tier) = 0:
+      valid values: [standard, silver, gold]
+  - invalid_count(email) = 0:
+      valid regex: '^[^@]+@[^@]+\.[^@]+$'
+  - invalid_count(__op) = 0:
+      valid values: [r, c, u, d]
