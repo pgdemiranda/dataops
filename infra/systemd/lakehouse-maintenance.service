@@ -1,0 +1,8 @@
+[Unit]
+Description=DataOps Lakehouse Iceberg Maintenance
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/projects/pessoal/dataops
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/uv run python scripts/fase5_maintenance.py --retain-last 2 --target-mb 64
