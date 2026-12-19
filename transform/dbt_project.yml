@@ -1,0 +1,15 @@
+name: lakehouse
+version: "1.0.0"
+profile: lakehouse
+
+model-paths: ["models"]
+macro-paths: ["macros"]
+target-path: "target"
+clean-targets: ["target", "dbt_packages", "logs"]
+
+models:
+  lakehouse:
+    silver:
+      +schema: silver
+    gold:
+      +schema: gold

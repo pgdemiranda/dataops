@@ -1,0 +1,17 @@
+version: 2
+
+models:
+  - name: daily_revenue
+    columns:
+      - name: order_date
+        data_tests:
+          - not_null
+      - name: customer_tier
+        data_tests:
+          - not_null
+      - name: orders_count
+        data_tests:
+          - not_null
+      - name: gross_revenue
+        data_tests:
+          - not_null

@@ -1,0 +1,32 @@
+lakehouse:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: ":memory:"
+      database: lk
+      schema: silver
+      threads: 1
+      extensions:
+        - iceberg
+      secrets:
+        - type: s3
+          name: silo
+          key_id: "{{ env_var('SILO_ROOT_USER') }}"
+          secret: "{{ env_var('SILO_ROOT_PASSWORD') }}"
+          region: "{{ env_var('S3_REGION') }}"
+          endpoint: "{{ env_var('S3_ENDPOINT') | replace('http://', '') |
+          replace('https://', '') }}"
+          url_style: path
+          use_ssl: "false"
+      attach:
+        - path: "{{ env_var('ICEBERG_WAREHOUSE') }}"
+          type: iceberg
+          alias: lk
+          options:
+            authorization_type: none
+            endpoint: "{{ env_var('ICEBERG_CATALOG_URI') }}"
+          capabilities:
+            supports_rename: false
+            supports_drop_cascade: false
+            native_partitioned_by: true

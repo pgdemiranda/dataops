@@ -18,3 +18,8 @@ AGENTS.md
 .pytest_cache/
 *.duckdb
 *.duckdb.wal
+
+# dbt artifacts
+transform/target/
+transform/logs/
+transform/dbt_packages/
