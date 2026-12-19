@@ -32,6 +32,51 @@ Laboratório prático de engenharia de dados (DataOps) voltado à construção p
 4. **Fase 4 — Modelagem Medallion:** transformações com `dbt-duckdb` usando `MERGE INTO` nas camadas `silver` e `gold`, com análise de `EXPLAIN` para verificar partition pruning.
 5. **Fase 5 — Manutenção e FinOps:** compactação de small files e expiração de snapshots via PyIceberg agendadas com `systemd timer`.
 
+## Operação do Laboratório
+
+### Subir o laboratório
+```bash
+docker compose up -d
+docker compose ps -a
+```
+
+Se quiser reativar a manutenção automática diária via `systemd --user`:
+```bash
+systemctl --user enable --now lakehouse-maintenance.timer
+systemctl --user list-timers lakehouse-maintenance.timer
+```
+
+Para executar uma rodada ponta a ponta do pipeline (OLTP -> CDC -> Data Contract -> Medallion -> Manutenção):
+```bash
+uv run python scripts/oltp_generator.py --batches 2 --interval 5
+sleep 5
+uv run --group soda python scripts/fase3_contracts.py
+uv run --env-file .env --group dbt dbt build --project-dir transform --profiles-dir transform
+uv run python scripts/fase5_maintenance.py
+```
+
+### Descer e desativar recursos ao encerrar os estudos (preservando dados)
+Desative primeiro o timer do `systemd` (evitando execuções falhas às `03:00` com a stack parada) e depois desça os containers sem `-v` para preservar os volumes (`pg_data`, `silo_data` e `debezium_data`):
+```bash
+systemctl --user disable --now lakehouse-maintenance.timer
+systemctl --user list-timers lakehouse-maintenance.timer
+docker compose down
+```
+
+Se não utilizar outros serviços `systemd --user` em background no servidor, também é possível desativar o *linger*:
+```bash
+loginctl disable-linger "$USER"
+```
+
+### Remoção total (opcional — apaga dados e volumes)
+Apenas se quiser zerar completamente o banco, o catálogo, o bucket S3 e remover os links do `systemd --user`:
+```bash
+systemctl --user disable --now lakehouse-maintenance.timer
+rm -f ~/.config/systemd/user/lakehouse-maintenance.service ~/.config/systemd/user/lakehouse-maintenance.timer
+systemctl --user daemon-reload
+docker compose down -v
+```
+
 ## Diário de Bordo
 
 ### Fase 1 — Fundação
