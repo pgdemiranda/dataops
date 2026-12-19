@@ -560,3 +560,62 @@ Encerramento operacional do Lakehouse com rotinas automatizadas de **manutençã
 - **Logs operacionais (`journalctl`):** `journalctl --user -u lakehouse-maintenance.service -n 30 --no-pager` — histórico completo de cada execução agendada ou manual, com consumo de CPU e memória.
 - **Lakekeeper UI (`http://localhost:8181/ui`):** cada tabela nos namespaces `bronze`, `silver` e `gold` exibe o histórico enxuto com apenas os `2` snapshots mais recentes após expiração.
 - **Pigsty Silo Console (`http://localhost:9001`):** em `warehouse/<table_uuid>/data/`, arquivos consolidados por partição (`1` `.parquet` por partição `order_date` na `silver`/`gold` e `1` `.parquet` consolidado na `bronze`).
+
+## Implementação em Cloud
+
+Como este laboratório foi desenhado sobre padrões abertos (**Apache Iceberg v2**, **Iceberg REST Catalog**, **S3**, **SQL/dbt** e **SodaCL**), toda a arquitetura pode ser portada para nuvem pública preservando os mesmos princípios — trocando apenas os componentes locais por equivalentes gerenciados conforme a escala e o orçamento.
+
+### Mapa de equivalência por camada
+
+| Camada | Local (`mimir`) | AWS | GCP | Databricks |
+| :--- | :--- | :--- | :--- | :--- |
+| **Origem OLTP** | PostgreSQL 17 (`wal_level=logical`) | Amazon RDS / Aurora PostgreSQL | Cloud SQL / AlloyDB for PostgreSQL | OLTP externo (RDS/Cloud SQL) ou Lakebase |
+| **Ingestão CDC** | Debezium Server Iceberg | AWS DMS (CDC) ou Debezium Server em ECS Fargate | **Datastream** (serverless) ou Debezium em Cloud Run / GKE | **Lakeflow Connect** (CDC gerenciado) ou Auto Loader |
+| **Object Storage** | Pigsty Silo (`warehouse`) | Amazon S3 / **Amazon S3 Tables** | **Cloud Storage (GCS)** | S3 / GCS / ADLS (storage da conta cloud) |
+| **Catálogo Iceberg** | Lakekeeper (REST) | AWS Glue Data Catalog (REST) / S3 Tables Catalog | **BigLake Metastore** (Iceberg REST Catalog) | **Unity Catalog** (Delta UniForm + Iceberg REST API) |
+| **Data Contracts** | Soda Core (`--group soda`) | Soda Core em ECS Task / Lambda | Soda Core em Cloud Run Jobs ou Dataplex Data Quality | Lakeflow Expectations (com quarentena) e/ou Soda Core |
+| **Transformação Medallion** | DuckDB + `dbt-duckdb` | `dbt-athena` (serverless) ou `dbt-duckdb` em ECS Fargate | **`dbt-bigquery`** (BigQuery Iceberg) ou `dbt-duckdb` em Cloud Run Jobs | **`dbt-databricks`** ou Lakeflow Declarative Pipelines |
+| **Manutenção & FinOps** | PyIceberg + `systemd timer` | **S3 Tables** (automático) ou Glue Table Optimizer + EventBridge | Manutenção gerenciada do BigLake Iceberg ou PyIceberg em Cloud Run Jobs + **Cloud Scheduler** | **Predictive Optimization** (`OPTIMIZE`/`VACUUM` automáticos) + Lakeflow Jobs |
+| **Segurança / IAM** | Rede local (`127.0.0.1`) + STS | IAM Roles + Lake Formation (credential vending) | IAM + BigLake fine-grained access control | Unity Catalog (RBAC, row/column masking e lineage) |
+
+### Estratégias arquiteturais por plataforma
+
+#### 1. GCP (Google Cloud Platform)
+Há duas estratégias complementares no GCP dependendo do volume de dados:
+
+- **Rota nativa serverless (BigLake + BigQuery Iceberg — ideal para escala):**
+  `Cloud SQL (Postgres)` -> **`Datastream`** (CDC gerenciado sem servidor) gravando em **`GCS`** sob o **`BigLake Metastore`** (catálogo Iceberg REST aberto) -> **`dbt-bigquery`** executando `MERGE INTO` e *partition pruning* sobre *BigQuery Tables for Apache Iceberg* -> validação com `Soda Core` em **Cloud Run Jobs** (ou `Dataplex`) -> orquestração via **Cloud Scheduler + Cloud Workflows** (ou Cloud Composer/Airflow para DAGs complexos).
+- **Rota ultraleve ("lift-and-shift" do `mimir` — menor custo para volumes pequenos/médios):**
+  Manter exatamente o código Python/SQL deste repositório (`Soda Core`, `dbt-duckdb` e `PyIceberg`) empacotado em containers efêmeros rodando em **Cloud Run Jobs** (cobrança por segundo, zero cluster ocioso), lendo e gravando diretamente no **GCS** + **BigLake Metastore** (ou Lakekeeper no Cloud Run) e disparado pelo **Cloud Scheduler**.
+
+#### 2. AWS (Amazon Web Services)
+- **Rota nativa Iceberg (`S3 Tables` + Athena):**
+  `RDS / Aurora PostgreSQL` -> **`AWS DMS`** (modo CDC) ou `Debezium Server` em **ECS Fargate** -> **`Amazon S3 Tables`** (buckets especializados em Apache Iceberg com compactação, expiração de snapshots e limpeza de *orphan files* gerenciadas automaticamente pela AWS, eliminando a necessidade de manter scripts manuais da Fase 5) -> **`dbt-athena`** para `silver`/`gold` -> `Soda Core` em **ECS Task** -> agendamento com **EventBridge Scheduler + Step Functions**.
+- **Rota enxuta com DuckDB:**
+  Substituir o Athena por `dbt-duckdb` em **ECS Fargate** para cargas de até dezenas de GB por execução, evitando pagar por volume escaneado em queries exploratórias repetidas e mantendo compatibilidade direta com os modelos deste projeto.
+
+#### 3. Databricks (Lakehouse gerenciado ponta a ponta)
+- **Rota unificada (`Lakeflow` + `Unity Catalog`):**
+  `RDS / Cloud SQL` -> **`Lakeflow Connect`** (captura CDC contínua sem gerenciar conectores Debezium) -> **`Unity Catalog`** com **Delta UniForm** e **Iceberg REST API** (mesma tabela física acessível tanto via Delta quanto via motores Iceberg externos, sem duplicação de dados) -> **`dbt-databricks`** ou **Lakeflow Declarative Pipelines** usando `MERGE INTO` e **Liquid Clustering** (evolução dinâmica do particionamento estático) -> qualidade nativa com **Expectations** (suportando descarte, falha ou quarentena declarativa) -> **`Predictive Optimization`** cuidando automaticamente de compactação, *clustering* e limpeza de arquivos antigos.
+
+### Como escolher a estratégia
+- **Menor custo e reuso máximo deste repositório:** **GCP Cloud Run Jobs** ou **AWS ECS Fargate** executando `dbt-duckdb` + `Soda Core` + `PyIceberg` sobre `GCS`/`S3` + catálogo Iceberg REST gerenciado.
+- **Escala analítica serverless (centenas de GB a TB+):** **GCP (`Datastream + GCS + BigLake Iceberg + dbt-bigquery`)** ou **AWS (`DMS/Debezium + S3 Tables + dbt-athena`)**.
+- **Time enxuto buscando tudo integrado (CDC, governança, lineage e FinOps automático):** **Databricks (`Lakeflow Connect + Unity Catalog/UniForm + dbt-databricks + Predictive Optimization`)**.
+- **Por que começar aberto com Iceberg compensa:** como os dados ficam em `.parquet` + metadados abertos Apache Iceberg no object storage, é possível iniciar na rota enxuta (`DuckDB` em Cloud Run/ECS) e promover depois para BigQuery, Athena ou Databricks sem migrar nem reescrever o histórico de dados (*zero vendor lock-in*).
+
+## Próximos Passos
+
+Possíveis evoluções para as próximas iterações do laboratório, mantendo a filosofia enxuta no `mimir` (sem Kafka nem Spark):
+
+1. **Write-Audit-Publish (WAP) com Branches do Iceberg (Cap. 10 de *Apache Iceberg*):** gravar novas cargas em uma *branch* Iceberg isolada (`create_branch`), executar Soda Core e `dbt test` sobre a *branch* e só promover com `fast_forward_branch` para `main` quando todas as validações passarem — evitando que dados inválidos toquem a `main`.
+2. **Quarentena de dados (*Data Quarantining*) e contratos na `silver`/`gold` (Cap. 6 de *Data Contracts*):** evoluir o *circuit breaker* atual para desviar apenas linhas inválidas para uma tabela de quarentena (`quarantine.orders`) enquanto registros válidos seguem para a `silver`, além de formalizar contratos também na saída das camadas analíticas.
+3. **SCD Type 2 + `ASOF JOIN` na Medallion (Cap. 4.8 de *DuckDB in Action*):** modelar `silver.customers` como SCD Type 2 (histórico completo de mudanças de `tier` com `valid_from`/`valid_to`) e usar `ASOF JOIN` na `gold` para associar cada pedido ao `tier` vigente do cliente no instante exato da compra.
+4. **Orquestração baseada em Assets (Cap. 8.4 de *DuckDB in Action*):** substituir a execução manual encadeada (`Soda -> dbt -> manutenção`) por um orquestrador leve como Dagster (para grafo visual de linhagem, *retries* e histórico) ou por um fluxo unificado acionado pelo `systemd`.
+5. **FinOps completo — limpeza física de *orphan files* e teste de escala (100k–1M linhas):** validar a remoção física real dos arquivos `.parquet` expirados/órfãos no Pigsty Silo e executar benchmarks com centenas de milhares de registros para quantificar em escala o ganho de *sorting*, *partition pruning* e compactação.
+6. **Segurança e observabilidade 24/7 (Cap. 12 de *Apache Iceberg*):**
+   - **Segurança:** habilitar autenticação OIDC leve no Lakekeeper (ex.: Dex ou Authelia em Go, ~30–50 MB de RAM) com papéis separados por camada (`debezium` gravando apenas na `bronze`, `dbt` na `silver`/`gold` e perfis somente leitura na `gold`).
+   - **Observabilidade:** coletar `/q/metrics` do Debezium, `wal_lag` do PostgreSQL e falhas de Data Contracts com alertas leves (ex.: webhook/ntfy/Telegram ou VictoriaMetrics).
+
+### Ordem natural sugerida para a Iteração 2
+Combinar **1 (WAP com Branches Iceberg)** + **2 (Quarentena)** + **3 (SCD Type 2 + `ASOF JOIN`)**, aprofundando diretamente os três livros âncoras sem adicionar nenhum container novo ao orçamento de RAM.
